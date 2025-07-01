@@ -5,28 +5,33 @@ import findUp from 'next/dist/compiled/find-up'
 import nextPkgJson from 'next/package.json'
 import type { UnwrapPromise } from './coalesced-function'
 import { isCI } from '../server/ci-info'
-import { getRegistry } from './helpers/get-registry'
+import { getPkgManager } from './helpers/get-pkg-manager'
+import { execSync } from 'node:child_process'
 
 let registry: string | undefined
 
-async function fetchPkgInfo(pkg: string) {
-  if (!registry) registry = getRegistry()
-  const res = await fetch(`${registry}${pkg}`)
+async function fetchPkgInfo(dir: string, pkg: string) {
+  const pkgManager = getPkgManager(dir)
 
-  if (!res.ok) {
+  try {
+    const output = execSync(`${pkgManager} show ${pkg}@${nextPkgJson.version} --json`, {
+      encoding: 'utf8',
+    })
+
+    const data = JSON.parse(output)
+
+    return {
+      os: data.os,
+      cpu: data.cpu,
+      engines: data.engines,
+      tarball: data.dist.tarball,
+      integrity: data.dist.integrity,
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
     throw new Error(
-      `Failed to fetch registry info for ${pkg}, got status ${res.status}`
+      `Failed to fetch package info for ${pkg} using ${pkgManager}. Cause: ${message}`
     )
-  }
-  const data = await res.json()
-  const versionData = data.versions[nextPkgJson.version]
-
-  return {
-    os: versionData.os,
-    cpu: versionData.cpu,
-    engines: versionData.engines,
-    tarball: versionData.dist.tarball,
-    integrity: versionData.dist.integrity,
   }
 }
 
@@ -146,7 +151,7 @@ export async function patchIncorrectLockfile(dir: string) {
       return
     }
     const pkgsData = await Promise.all(
-      missingSwcPkgs.map((pkg) => fetchPkgInfo(pkg))
+      missingSwcPkgs.map((pkg) => fetchPkgInfo(dir, pkg))
     )
 
     for (let i = 0; i < pkgsData.length; i++) {
