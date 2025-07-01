@@ -8,15 +8,16 @@ import { isCI } from '../server/ci-info'
 import { getPkgManager } from './helpers/get-pkg-manager'
 import { execSync } from 'node:child_process'
 
-let registry: string | undefined
-
 async function fetchPkgInfo(dir: string, pkg: string) {
   const pkgManager = getPkgManager(dir)
 
   try {
-    const output = execSync(`${pkgManager} show ${pkg}@${nextPkgJson.version} --json`, {
-      encoding: 'utf8',
-    })
+    const output = execSync(
+      `${pkgManager} show ${pkg}@${nextPkgJson.version} --json`,
+      {
+        encoding: 'utf8',
+      }
+    )
 
     const data = JSON.parse(output)
 
