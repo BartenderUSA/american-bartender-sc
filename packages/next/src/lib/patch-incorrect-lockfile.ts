@@ -8,25 +8,29 @@ import { isCI } from '../server/ci-info'
 import { getPkgManager } from './helpers/get-pkg-manager'
 import { execSync } from 'node:child_process'
 
-async function fetchPkgInfo(dir: string, pkg: string) {
+export async function fetchPkgInfo(dir: string, pkg: string) {
   const pkgManager = getPkgManager(dir)
 
-  try {
-    const output = execSync(
-      `${pkgManager} show ${pkg}@${nextPkgJson.version} --json`,
-      {
-        encoding: 'utf8',
-      }
-    )
+  const command = pkgManager === 'yarn' ? 'info' : 'show'
 
-    const data = JSON.parse(output)
+  try {
+    const quotedPkg = `"${pkg}@${nextPkgJson.version}"`
+
+    const output = execSync(`${pkgManager} ${command} ${quotedPkg} --json`, {
+      encoding: 'utf8',
+    })
+
+    const rawData = JSON.parse(output)
+
+    const pkgData =
+      pkgManager === 'yarn' && rawData.data ? rawData.data : rawData
 
     return {
-      os: data.os,
-      cpu: data.cpu,
-      engines: data.engines,
-      tarball: data.dist.tarball,
-      integrity: data.dist.integrity,
+      os: pkgData.os,
+      cpu: pkgData.cpu,
+      engines: pkgData.engines,
+      tarball: pkgData.dist.tarball,
+      integrity: pkgData.dist.integrity,
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
