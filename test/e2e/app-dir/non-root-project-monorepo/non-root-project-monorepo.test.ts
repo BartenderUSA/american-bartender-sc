@@ -44,7 +44,6 @@ describe('non-root-project-monorepo', () => {
       expect(await browser.elementByCss('p').text()).toBe('Hello Typescript')
       await assertNoRedbox(browser)
       expect(await browser.elementByCss('p').text()).toBe('Hello Typescript')
-      await browser.close()
     })
   })
 
@@ -76,7 +75,6 @@ describe('non-root-project-monorepo', () => {
           /^file:\/\/.*\/next-install-[^/]+\/apps\/web\/app\/import-meta-url-ssr\/page.tsx$/
         )
       }
-      await browser.close()
     })
   })
 
@@ -124,7 +122,6 @@ describe('non-root-project-monorepo', () => {
            ]
           `)
         }
-        await browser.close()
       })
 
       it('should work on SSR', async () => {
@@ -168,7 +165,6 @@ describe('non-root-project-monorepo', () => {
            ]
           `)
         }
-        await browser.close()
       })
 
       it('should work on client-side', async () => {
@@ -212,7 +208,6 @@ describe('non-root-project-monorepo', () => {
            ]
           `)
         }
-        await browser.close()
       })
     })
   }
