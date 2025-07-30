@@ -770,6 +770,10 @@ export default class HotReloaderWebpack implements NextJsHotReloaderInterface {
 
     const fallbackCompiler = getWebpackBundler()(fallbackConfig)
 
+    if (!fallbackCompiler) {
+      throw new Error('No Compiler from webpack')
+    }
+
     this.fallbackWatcher = await new Promise((resolve) => {
       let bootedFallbackCompiler = false
       fallbackCompiler.watch(
