@@ -75,6 +75,7 @@ import type { PageExtensions } from './page-extensions-type'
 import type { MappedPages } from './build-context'
 import { PAGE_TYPES } from '../lib/page-types'
 import { isAppPageRoute } from '../lib/is-app-page-route'
+import { copyFile, mkdir } from 'fs/promises'
 
 export function sortByPageExts(pageExtensions: PageExtensions) {
   return (a: string, b: string) => {
@@ -267,6 +268,12 @@ export async function createPagesMapping({
 
     let route = pagesType === 'app' ? normalizeMetadataRoute(pageKey) : pageKey
 
+    if (route.endsWith('/__static_metadata_file__')) {
+      // These files will be copied under {distDir}/static/metadata/...
+      // and served as static files on requests.
+      return
+    }
+
     if (
       pagesType === 'app' &&
       isMetadataRouteFile(pagePath, pageExtensions, true)
@@ -333,6 +340,45 @@ export async function createPagesMapping({
       return {}
     }
   }
+}
+
+export async function copyMetadataStaticFiles({
+  distDir,
+  pagePaths,
+  appDir,
+  pagesType,
+  pageExtensions,
+}: {
+  distDir: string
+  pagePaths: string[]
+  appDir: string
+  pagesType: PAGE_TYPES
+  pageExtensions: PageExtensions
+}) {
+  if (pagesType !== PAGE_TYPES.APP) {
+    return
+  }
+  const promises = pagePaths.map<Promise<void>>(async (pagePath) => {
+    const pageKey = getPageFromPath(pagePath, pageExtensions)
+    const route = normalizeMetadataRoute(pageKey)
+
+    if (!route.endsWith('/__static_metadata_file__')) {
+      return
+    }
+
+    const filePath = join(appDir, pagePath)
+    const targetPath = join(
+      distDir,
+      'static',
+      'metadata',
+      normalizeAppPath(route.replace('/__static_metadata_file__', ''))
+    )
+
+    await mkdir(dirname(targetPath), { recursive: true })
+    await copyFile(filePath, targetPath)
+  })
+
+  await Promise.all(promises)
 }
 
 export interface CreateEntrypointsParams {

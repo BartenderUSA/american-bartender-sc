@@ -107,6 +107,7 @@ import {
 import type { EventBuildFeatureUsage } from '../telemetry/events'
 import { Telemetry } from '../telemetry/storage'
 import {
+  copyMetadataStaticFiles,
   createPagesMapping,
   getStaticInfoIncludingLayouts,
   sortByPageExts,
@@ -1240,6 +1241,25 @@ export default async function build(
               appDir,
             })
           )
+
+        await nextBuildSpan
+          .traceChild('copy-metadata-static-files')
+          .traceAsyncFn(() => {
+            console.log({
+              appDir,
+              pagesType: PAGE_TYPES.APP,
+              pagePaths: appPaths,
+              distDir,
+              pageExtensions: config.pageExtensions,
+            })
+            return copyMetadataStaticFiles({
+              appDir,
+              pagesType: PAGE_TYPES.APP,
+              pagePaths: appPaths,
+              distDir,
+              pageExtensions: config.pageExtensions,
+            })
+          })
 
         NextBuildContext.mappedAppPages = mappedAppPages
       }
