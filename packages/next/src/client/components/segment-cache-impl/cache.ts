@@ -53,16 +53,24 @@ import {
 import { createTupleMap, type TupleMap, type Prefix } from './tuple-map'
 import { createLRU } from './lru'
 import {
+  appendSegmentCacheKeyPart,
+  appendSegmentRequestKeyPart,
   convertSegmentPathToStaticExportFilename,
-  encodeChildSegmentKey,
-  encodeSegment,
-  ROOT_SEGMENT_KEY,
+  createSegmentCacheKeyPart,
+  createSegmentRequestKeyPart,
+  ROOT_SEGMENT_CACHE_KEY,
+  ROOT_SEGMENT_REQUEST_KEY,
+  type SegmentCacheKey,
+  type SegmentRequestKey,
 } from '../../../shared/lib/segment-cache/segment-value-encoding'
 import type {
   FlightRouterState,
   NavigationFlightResponse,
 } from '../../../server/app-render/types'
-import { normalizeFlightData } from '../../flight-data-helpers'
+import {
+  normalizeFlightData,
+  writeParamValueIntoSegment,
+} from '../../flight-data-helpers'
 import { STATIC_STALETIME_MS } from '../router-reducer/prefetch-cache-utils'
 import { pingVisibleLinks } from '../links'
 import { PAGE_SEGMENT_KEY } from '../../../shared/lib/segment'
@@ -94,7 +102,8 @@ import { FetchStrategy } from '../segment-cache'
 // Rust Futures, or React Suspense.
 
 export type RouteTree = {
-  key: string
+  cacheKey: SegmentCacheKey
+  requestKey: SegmentRequestKey
   // TODO: Remove the `segment` field, now that it can be reconstructed
   // from `param`.
   segment: FlightRouterStateSegment
@@ -414,7 +423,7 @@ export function readRouteCacheEntry(
 export function getSegmentKeypathForTask(
   task: PrefetchTask,
   route: FulfilledRouteCacheEntry,
-  path: string
+  cacheKey: SegmentCacheKey
 ): Prefix<SegmentCacheKeypath> {
   // When a prefetch includes dynamic data, the search params are included
   // in the result, so we must include the search string in the segment
@@ -427,19 +436,19 @@ export function getSegmentKeypathForTask(
     task.fetchStrategy === FetchStrategy.Full ||
     task.fetchStrategy === FetchStrategy.PPRRuntime ||
     !route.isPPREnabled
-  return isDynamicTask && path.endsWith('/' + PAGE_SEGMENT_KEY)
-    ? [path, route.renderedSearch]
-    : [path]
+  return isDynamicTask && cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)
+    ? [cacheKey, route.renderedSearch]
+    : [cacheKey]
 }
 
 export function readSegmentCacheEntry(
   now: number,
   route: FulfilledRouteCacheEntry,
-  path: string
+  cacheKey: SegmentCacheKey
 ): SegmentCacheEntry | null {
-  if (!path.endsWith('/' + PAGE_SEGMENT_KEY)) {
+  if (!cacheKey.endsWith('/' + PAGE_SEGMENT_KEY)) {
     // Fast path. Search params only exist on page segments.
-    return readExactSegmentCacheEntry(now, [path])
+    return readExactSegmentCacheEntry(now, [cacheKey])
   }
 
   const renderedSearch = route.renderedSearch
@@ -448,7 +457,7 @@ export function readSegmentCacheEntry(
     // using a dynamic request, then we will have an entry with search params.
     // Check for that case first.
     const entryWithSearchParams = readExactSegmentCacheEntry(now, [
-      path,
+      cacheKey,
       renderedSearch,
     ])
     if (entryWithSearchParams !== null) {
@@ -462,7 +471,7 @@ export function readSegmentCacheEntry(
   // as dynamic.
   //
   // See corresponding logic in `getSegmentKeypathForTask`.
-  const entryWithoutSearchParams = readExactSegmentCacheEntry(now, [path])
+  const entryWithoutSearchParams = readExactSegmentCacheEntry(now, [cacheKey])
   return entryWithoutSearchParams
 }
 
@@ -596,9 +605,9 @@ export function readOrCreateSegmentCacheEntry(
   now: number,
   task: PrefetchTask,
   route: FulfilledRouteCacheEntry,
-  path: string
+  cacheKey: SegmentCacheKey
 ): SegmentCacheEntry {
-  const keypath = getSegmentKeypathForTask(task, route, path)
+  const keypath = getSegmentKeypathForTask(task, route, cacheKey)
   const existingEntry = readExactSegmentCacheEntry(now, keypath)
   if (existingEntry !== null) {
     return existingEntry
@@ -881,14 +890,19 @@ function rejectSegmentCacheEntry(
 
 function convertRootTreePrefetchToRouteTree(
   rootTree: RootTreePrefetch,
-  renderedPathname: string
+  renderedPathname: string,
+  renderedSearch: NormalizedSearch
 ) {
   // Remove trailing and leading slashes
   const pathnameParts = renderedPathname.split('/').filter((p) => p !== '')
   const index = 0
   return convertTreePrefetchToRouteTree(
     rootTree.tree,
-    ROOT_SEGMENT_KEY,
+    rootTree.tree.segment,
+    null,
+    ROOT_SEGMENT_REQUEST_KEY,
+    ROOT_SEGMENT_CACHE_KEY,
+    renderedSearch,
     pathnameParts,
     index
   )
@@ -896,7 +910,11 @@ function convertRootTreePrefetchToRouteTree(
 
 function convertTreePrefetchToRouteTree(
   prefetch: TreePrefetch,
-  key: string,
+  segment: FlightRouterStateSegment,
+  param: RouteParam | null,
+  requestKey: SegmentRequestKey,
+  cacheKey: SegmentCacheKey,
+  renderedSearch: NormalizedSearch,
   pathnameParts: Array<string>,
   pathnamePartsIndex: number
 ): RouteTree {
@@ -906,42 +924,6 @@ function convertTreePrefetchToRouteTree(
   // it once instead of on every access. This same cache key is also used to
   // request the segment from the server.
 
-  let segment = prefetch.segment
-
-  let doesAppearInURL: boolean
-  let param: RouteParam | null = null
-  if (Array.isArray(segment)) {
-    // This segment is parameterized. Get the param from the pathname.
-    const paramType = segment[2] as DynamicParamTypesShort
-    const paramValue = parseDynamicParamFromURLPart(
-      paramType,
-      pathnameParts,
-      pathnamePartsIndex
-    )
-    param = {
-      name: segment[0],
-      value: paramValue,
-      type: paramType,
-    }
-
-    // Assign a cache key to the segment, based on the param value. In the
-    // pre-Segment Cache implementation, the server computes this and sends it
-    // in the body of the response. In the Segment Cache implementation, the
-    // server sends an empty string and we fill it in here.
-    // TODO: This will land in a follow up PR.
-    // segment[1] = getCacheKeyForDynamicParam(paramValue)
-
-    doesAppearInURL = true
-  } else {
-    doesAppearInURL = doesStaticSegmentAppearInURL(segment)
-  }
-
-  // Only increment the index if the segment appears in the URL. If it's a
-  // "virtual" segment, like a route group, it remains the same.
-  const childPathnamePartsIndex = doesAppearInURL
-    ? pathnamePartsIndex + 1
-    : pathnamePartsIndex
-
   let slots: { [parallelRouteKey: string]: RouteTree } | null = null
   const prefetchSlots = prefetch.slots
   if (prefetchSlots !== null) {
@@ -949,17 +931,59 @@ function convertTreePrefetchToRouteTree(
     for (let parallelRouteKey in prefetchSlots) {
       const childPrefetch = prefetchSlots[parallelRouteKey]
       const childSegment = childPrefetch.segment
-      // TODO: Eventually, the param values will not be included in the response
-      // from the server. We'll instead fill them in on the client by parsing
-      // the URL. This is where we'll do that.
-      const childKey = encodeChildSegmentKey(
-        key,
+
+      let childDoesAppearInURL: boolean
+      let childParam: RouteParam | null = null
+      if (Array.isArray(childSegment)) {
+        // This segment is parameterized. Get the param from the pathname.
+        const childParamType = childSegment[2] as DynamicParamTypesShort
+        const childParamValue = parseDynamicParamFromURLPart(
+          childParamType,
+          pathnameParts,
+          pathnamePartsIndex
+        )
+
+        // Update the segment in place to fill in the param value.
+        writeParamValueIntoSegment(
+          childParamValue,
+          childSegment,
+          renderedSearch
+        )
+
+        childParam = {
+          name: childSegment[0],
+          value: childParamValue,
+          type: childParamType,
+        }
+        childDoesAppearInURL = true
+      } else {
+        childDoesAppearInURL = doesStaticSegmentAppearInURL(childSegment)
+      }
+
+      // Only increment the index if the segment appears in the URL. If it's a
+      // "virtual" segment, like a route group, it remains the same.
+      const childPathnamePartsIndex = childDoesAppearInURL
+        ? pathnamePartsIndex + 1
+        : pathnamePartsIndex
+
+      const childRequestKeyPart = createSegmentRequestKeyPart(childSegment)
+      const childRequestKey = appendSegmentRequestKeyPart(
+        requestKey,
         parallelRouteKey,
-        encodeSegment(childSegment)
+        childRequestKeyPart
+      )
+      const childCacheKey = appendSegmentCacheKeyPart(
+        cacheKey,
+        parallelRouteKey,
+        createSegmentCacheKeyPart(childRequestKeyPart, childSegment)
       )
       slots[parallelRouteKey] = convertTreePrefetchToRouteTree(
         childPrefetch,
-        childKey,
+        childSegment,
+        childParam,
+        childRequestKey,
+        childCacheKey,
+        renderedSearch,
         pathnameParts,
         childPathnamePartsIndex
       )
@@ -967,7 +991,8 @@ function convertTreePrefetchToRouteTree(
   }
 
   return {
-    key,
+    cacheKey,
+    requestKey,
     segment,
     param,
     slots,
@@ -983,13 +1008,15 @@ function convertRootFlightRouterStateToRouteTree(
 ): RouteTree {
   return convertFlightRouterStateToRouteTree(
     flightRouterState,
-    ROOT_SEGMENT_KEY
+    ROOT_SEGMENT_CACHE_KEY,
+    ROOT_SEGMENT_REQUEST_KEY
   )
 }
 
 function convertFlightRouterStateToRouteTree(
   flightRouterState: FlightRouterState,
-  key: string
+  cacheKey: SegmentCacheKey,
+  requestKey: SegmentRequestKey
 ): RouteTree {
   let slots: { [parallelRouteKey: string]: RouteTree } | null = null
 
@@ -1000,14 +1027,21 @@ function convertFlightRouterStateToRouteTree(
     // TODO: Eventually, the param values will not be included in the response
     // from the server. We'll instead fill them in on the client by parsing
     // the URL. This is where we'll do that.
-    const childKey = encodeChildSegmentKey(
-      key,
+    const childRequestKeyPart = createSegmentRequestKeyPart(childSegment)
+    const childRequestKey = appendSegmentRequestKeyPart(
+      requestKey,
       parallelRouteKey,
-      encodeSegment(childSegment)
+      childRequestKeyPart
+    )
+    const childCacheKey = appendSegmentCacheKeyPart(
+      cacheKey,
+      parallelRouteKey,
+      createSegmentCacheKeyPart(childRequestKeyPart, childSegment)
     )
     const childTree = convertFlightRouterStateToRouteTree(
       childRouterState,
-      childKey
+      childCacheKey,
+      childRequestKey
     )
     if (slots === null) {
       slots = {
@@ -1047,7 +1081,8 @@ function convertFlightRouterStateToRouteTree(
   }
 
   return {
-    key,
+    cacheKey,
+    requestKey,
     segment,
     param,
     slots,
@@ -1091,7 +1126,7 @@ export async function fetchRouteOnCacheMiss(
   const key = task.key
   const href = key.href
   const nextUrl = key.nextUrl
-  const segmentPath = '/_tree'
+  const segmentPath = '/_tree' as SegmentRequestKey
 
   const headers: RequestHeaders = {
     [RSC_HEADER]: '1',
@@ -1242,7 +1277,8 @@ export async function fetchRouteOnCacheMiss(
 
       const routeTree = convertRootTreePrefetchToRouteTree(
         serverData,
-        renderedPathname
+        renderedPathname,
+        renderedSearch
       )
 
       const staleTimeMs = serverData.staleTime * 1000
@@ -1337,7 +1373,7 @@ export async function fetchSegmentOnCacheMiss(
   route: FulfilledRouteCacheEntry,
   segmentCacheEntry: PendingSegmentCacheEntry,
   routeKey: RouteCacheKey,
-  segmentPath: string
+  tree: RouteTree
 ): Promise<PrefetchSubtaskResult<FulfilledSegmentCacheEntry> | null> {
   // This function is allowed to use async/await because it contains the actual
   // fetch that gets issued on a cache miss. Notice it writes the result to the
@@ -1354,21 +1390,22 @@ export async function fetchSegmentOnCacheMiss(
   const url = new URL(route.canonicalUrl, routeKey.href)
   const nextUrl = routeKey.nextUrl
 
-  const normalizedSegmentPath =
-    segmentPath === ROOT_SEGMENT_KEY
+  const requestKey = tree.requestKey
+  const normalizedRequestKey =
+    requestKey === ROOT_SEGMENT_REQUEST_KEY
       ? // The root segment is a special case. To simplify the server-side
         // handling of these requests, we encode the root segment path as
         // `_index` instead of as an empty string. This should be treated as
         // an implementation detail and not as a stable part of the protocol.
         // It just needs to match the equivalent logic that happens when
         // prerendering the responses. It should not leak outside of Next.js.
-        '/_index'
-      : segmentPath
+        ('/_index' as SegmentRequestKey)
+      : requestKey
 
   const headers: RequestHeaders = {
     [RSC_HEADER]: '1',
     [NEXT_ROUTER_PREFETCH_HEADER]: '1',
-    [NEXT_ROUTER_SEGMENT_PREFETCH_HEADER]: normalizedSegmentPath,
+    [NEXT_ROUTER_SEGMENT_PREFETCH_HEADER]: normalizedRequestKey,
   }
   if (nextUrl !== null) {
     headers[NEXT_URL] = nextUrl
@@ -1376,7 +1413,7 @@ export async function fetchSegmentOnCacheMiss(
 
   const requestUrl = isOutputExportMode
     ? // In output: "export" mode, we need to add the segment path to the URL.
-      addSegmentPathToUrlInOutputExportMode(url, normalizedSegmentPath)
+      addSegmentPathToUrlInOutputExportMode(url, normalizedRequestKey)
     : url
   try {
     const response = await fetchPrefetchResponse(requestUrl, headers)
@@ -1456,7 +1493,7 @@ export async function fetchSegmentPrefetchesUsingDynamicRequest(
     | FetchStrategy.PPRRuntime
     | FetchStrategy.Full,
   dynamicRequestTree: FlightRouterState,
-  spawnedEntries: Map<string, PendingSegmentCacheEntry>
+  spawnedEntries: Map<SegmentCacheKey, PendingSegmentCacheEntry>
 ): Promise<PrefetchSubtaskResult<null> | null> {
   const url = new URL(route.canonicalUrl, task.key.href)
   const nextUrl = task.key.nextUrl
@@ -1589,7 +1626,8 @@ function writeDynamicTreeResponseIntoCache(
 
   const normalizedFlightDataResult = normalizeFlightData(
     serverData.f,
-    renderedPathname
+    renderedPathname,
+    renderedSearch
   )
   if (
     // A string result means navigating to this route will result in an
@@ -1658,7 +1696,7 @@ function writeDynamicTreeResponseIntoCache(
 }
 
 function rejectSegmentEntriesIfStillPending(
-  entries: Map<string, SegmentCacheEntry>,
+  entries: Map<SegmentCacheKey, SegmentCacheEntry>,
   staleAt: number
 ): Array<FulfilledSegmentCacheEntry> {
   const fulfilledEntries = []
@@ -1683,7 +1721,7 @@ function writeDynamicRenderResponseIntoCache(
   serverData: NavigationFlightResponse,
   isResponsePartial: boolean,
   route: FulfilledRouteCacheEntry,
-  spawnedEntries: Map<string, PendingSegmentCacheEntry> | null
+  spawnedEntries: Map<SegmentCacheKey, PendingSegmentCacheEntry> | null
 ): Array<FulfilledSegmentCacheEntry> | null {
   if (serverData.b !== getAppBuildId()) {
     // The server build does not match the client. Treat as a 404. During
@@ -1700,8 +1738,13 @@ function writeDynamicRenderResponseIntoCache(
   // Get the URL that was used to render the target page. This may be different
   // from the URL in the request URL, if the page was rewritten.
   const renderedPathname = getRenderedPathname(response)
+  const renderedSearch = getRenderedSearch(response)
 
-  const flightDatas = normalizeFlightData(serverData.f, renderedPathname)
+  const flightDatas = normalizeFlightData(
+    serverData.f,
+    renderedPathname,
+    renderedSearch
+  )
   if (typeof flightDatas === 'string') {
     // This means navigating to this route will result in an MPA navigation.
     // TODO: We should cache this, too, so that the MPA navigation is immediate.
@@ -1728,14 +1771,21 @@ function writeDynamicRenderResponseIntoCache(
       //
       //   [string, Segment, string, Segment, string, Segment, ...]
       const segmentPath = flightData.segmentPath
-      let segmentKey = ROOT_SEGMENT_KEY
+      let requestKey = ROOT_SEGMENT_REQUEST_KEY
+      let cacheKey = ROOT_SEGMENT_CACHE_KEY
       for (let i = 0; i < segmentPath.length; i += 2) {
         const parallelRouteKey: string = segmentPath[i]
         const segment: FlightRouterStateSegment = segmentPath[i + 1]
-        segmentKey = encodeChildSegmentKey(
-          segmentKey,
+        const requestKeyPart = createSegmentRequestKeyPart(segment)
+        requestKey = appendSegmentRequestKeyPart(
+          requestKey,
           parallelRouteKey,
-          encodeSegment(segment)
+          requestKeyPart
+        )
+        cacheKey = appendSegmentCacheKeyPart(
+          cacheKey,
+          parallelRouteKey,
+          createSegmentCacheKeyPart(requestKeyPart, segment)
         )
       }
 
@@ -1745,9 +1795,11 @@ function writeDynamicRenderResponseIntoCache(
         fetchStrategy,
         route,
         staleAt,
+        flightData.tree,
         seedData,
         isResponsePartial,
-        segmentKey,
+        cacheKey,
+        requestKey,
         spawnedEntries
       )
     }
@@ -1797,18 +1849,23 @@ function writeSeedDataIntoCache(
     | FetchStrategy.Full,
   route: FulfilledRouteCacheEntry,
   staleAt: number,
+  flightRouterState: FlightRouterState,
   seedData: CacheNodeSeedData,
   isResponsePartial: boolean,
-  key: string,
-  entriesOwnedByCurrentTask: Map<string, PendingSegmentCacheEntry> | null
+  cacheKey: SegmentCacheKey,
+  requestKey: SegmentRequestKey,
+  entriesOwnedByCurrentTask: Map<
+    SegmentCacheKey,
+    PendingSegmentCacheEntry
+  > | null
 ) {
   // This function is used to write the result of a dynamic server request
   // (CacheNodeSeedData) into the prefetch cache. It's used in cases where we
   // want to treat a dynamic response as if it were static. The two examples
   // where this happens are <Link prefetch={true}> (which implicitly opts
   // dynamic data into being static) and when prefetching a PPR-disabled route
-  const rsc = seedData[1]
-  const loading = seedData[3]
+  const rsc = seedData[0]
+  const loading = seedData[2]
   const isPartial = rsc === null || isResponsePartial
 
   // We should only write into cache entries that are owned by us. Or create
@@ -1816,7 +1873,7 @@ function writeSeedDataIntoCache(
   // created by a different task, because that causes data races.
   const ownedEntry =
     entriesOwnedByCurrentTask !== null
-      ? entriesOwnedByCurrentTask.get(key)
+      ? entriesOwnedByCurrentTask.get(cacheKey)
       : undefined
   if (ownedEntry !== undefined) {
     fulfillSegmentCacheEntry(ownedEntry, rsc, loading, staleAt, isPartial)
@@ -1826,7 +1883,7 @@ function writeSeedDataIntoCache(
       now,
       task,
       route,
-      key
+      cacheKey
     )
     if (possiblyNewEntry.status === EntryStatus.Empty) {
       // Confirmed this is a new entry. We can fulfill it.
@@ -1853,34 +1910,44 @@ function writeSeedDataIntoCache(
       )
       upsertSegmentEntry(
         now,
-        getSegmentKeypathForTask(task, route, key),
+        getSegmentKeypathForTask(task, route, cacheKey),
         newEntry
       )
     }
   }
   // Recursively write the child data into the cache.
-  const seedDataChildren = seedData[2]
-  if (seedDataChildren !== null) {
-    for (const parallelRouteKey in seedDataChildren) {
-      const childSeedData = seedDataChildren[parallelRouteKey]
-      if (childSeedData !== null) {
-        const childSegment = childSeedData[0]
-        writeSeedDataIntoCache(
-          now,
-          task,
-          fetchStrategy,
-          route,
-          staleAt,
-          childSeedData,
-          isResponsePartial,
-          encodeChildSegmentKey(
-            key,
-            parallelRouteKey,
-            encodeSegment(childSegment)
-          ),
-          entriesOwnedByCurrentTask
-        )
-      }
+  const flightRouterStateChildren = flightRouterState[1]
+  const seedDataChildren = seedData[1]
+  for (const parallelRouteKey in flightRouterStateChildren) {
+    const childFlightRouterState = flightRouterStateChildren[parallelRouteKey]
+    const childSeedData: CacheNodeSeedData | null | void =
+      seedDataChildren[parallelRouteKey]
+    if (childSeedData !== null && childSeedData !== undefined) {
+      const childSegment = childFlightRouterState[0]
+      const childRequestKeyPart = createSegmentRequestKeyPart(childSegment)
+      const childRequestKey = appendSegmentRequestKeyPart(
+        requestKey,
+        parallelRouteKey,
+        childRequestKeyPart
+      )
+      const childCacheKey = appendSegmentCacheKeyPart(
+        cacheKey,
+        parallelRouteKey,
+        createSegmentCacheKeyPart(childRequestKeyPart, childSegment)
+      )
+      writeSeedDataIntoCache(
+        now,
+        task,
+        fetchStrategy,
+        route,
+        staleAt,
+        childFlightRouterState,
+        childSeedData,
+        isResponsePartial,
+        childCacheKey,
+        childRequestKey,
+        entriesOwnedByCurrentTask
+      )
     }
   }
 }
@@ -1961,7 +2028,7 @@ function createPrefetchResponseStream(
 
 function addSegmentPathToUrlInOutputExportMode(
   url: URL,
-  segmentPath: string
+  segmentPath: SegmentRequestKey
 ): URL {
   if (isOutputExportMode) {
     // In output: "export" mode, we cannot use a header to encode the segment
